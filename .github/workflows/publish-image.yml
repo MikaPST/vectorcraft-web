@@ -12,10 +12,13 @@ on:
         required: false
         default: false
         type: boolean
+
   schedule:
     - cron: "17 3 * * *"
+
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - ".github/workflows/publish-image.yml"
       - "Dockerfile"
@@ -30,21 +33,41 @@ concurrency:
   group: vectorcraft-web-publish
   cancel-in-progress: false
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
+
     steps:
+      # --------------------------------------------------
+      # 1. Checkout packaging repository
+      # --------------------------------------------------
+
       - name: Checkout packaging repository
         uses: actions/checkout@v4
         with:
           path: packaging
+          persist-credentials: false
 
       - name: Validate packaging files
+        shell: bash
         run: |
           set -euo pipefail
+
           test -s packaging/Dockerfile
           test -s packaging/nginx.conf
           test -s packaging/.dockerignore
+
+          echo "Packaging files validated successfully."
+
+      # --------------------------------------------------
+      # 2. Resolve official upstream release
+      # --------------------------------------------------
 
       - name: Resolve official upstream release
         id: upstream-release
@@ -54,16 +77,47 @@ jobs:
         with:
           script: |
             const requested = (process.env.REQUESTED_TAG || '').trim();
-            const args = { owner: 'storytold', repo: 'vectorcraft' };
+
+            const args = {
+              owner: 'storytold',
+              repo: 'vectorcraft'
+            };
+
             const { data: release } = requested
-              ? await github.rest.repos.getReleaseByTag({ ...args, tag: requested })
+              ? await github.rest.repos.getReleaseByTag({
+                  ...args,
+                  tag: requested
+                })
               : await github.rest.repos.getLatestRelease(args);
-            if (!release.tag_name) throw new Error('No upstream release tag found');
+
+            if (!release.tag_name || release.draft) {
+              throw new Error('No published upstream release tag found');
+            }
+
             core.setOutput('tag', release.tag_name);
-            core.setOutput('name', release.name || `VectorCraft ${release.tag_name}`);
+
+            core.setOutput(
+              'name',
+              release.name || `VectorCraft ${release.tag_name}`
+            );
+
             core.setOutput('url', release.html_url);
-            core.setOutput('published_at', release.published_at || '');
-            core.setOutput('prerelease', String(release.prerelease));
+
+            core.setOutput(
+              'published_at',
+              release.published_at || ''
+            );
+
+            core.setOutput(
+              'prerelease',
+              String(release.prerelease)
+            );
+
+            core.info(`Selected upstream release: ${release.tag_name}`);
+
+      # --------------------------------------------------
+      # 3. Check existing packaging release
+      # --------------------------------------------------
 
       - name: Check existing packaging release
         id: release-check
@@ -74,14 +128,40 @@ jobs:
         with:
           script: |
             let exists = false;
+
             try {
-              await github.rest.repos.getReleaseByTag({ ...context.repo, tag: process.env.TAG });
+              await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag: process.env.TAG
+              });
+
               exists = true;
             } catch (error) {
-              if (error.status !== 404) throw error;
+              if (error.status !== 404) {
+                throw error;
+              }
             }
-            const forced = process.env.FORCE_REBUILD === 'true' || context.eventName === 'push';
-            core.setOutput('skip', String(exists && !forced));
+
+            const forced =
+              process.env.FORCE_REBUILD === 'true' ||
+              context.eventName === 'push';
+
+            core.setOutput(
+              'skip',
+              String(exists && !forced)
+            );
+
+            if (exists && !forced) {
+              core.info('This upstream release is already published.');
+            } else if (forced) {
+              core.info('A forced rebuild has been requested.');
+            } else {
+              core.info('A new upstream release will be packaged.');
+            }
+
+      # --------------------------------------------------
+      # 4. Checkout official upstream sources
+      # --------------------------------------------------
 
       - name: Checkout official VectorCraft release
         if: steps.release-check.outputs.skip != 'true'
@@ -90,6 +170,7 @@ jobs:
           repository: storytold/vectorcraft
           ref: ${{ steps.upstream-release.outputs.tag }}
           path: vectorcraft-src
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Checkout craft-fonts
@@ -100,18 +181,72 @@ jobs:
           path: craft-fonts
           persist-credentials: false
 
+      # --------------------------------------------------
+      # 5. Validate sources and record revisions
+      # --------------------------------------------------
+
       - name: Record upstream commits
         if: steps.release-check.outputs.skip != 'true'
         id: revisions
         shell: bash
         run: |
           set -euo pipefail
-          echo "vectorcraft=$(git -C vectorcraft-src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "short=$(git -C vectorcraft-src rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "fonts=$(git -C craft-fonts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          upstream_sha="$(git -C vectorcraft-src rev-parse HEAD)"
+          upstream_short="$(git -C vectorcraft-src rev-parse --short=12 HEAD)"
+          fonts_sha="$(git -C craft-fonts rev-parse HEAD)"
+
+          echo "vectorcraft=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "short=$upstream_short" >> "$GITHUB_OUTPUT"
+          echo "fonts=$fonts_sha" >> "$GITHUB_OUTPUT"
+
+          echo "VectorCraft commit: $upstream_sha"
+          echo "Craft fonts commit: $fonts_sha"
+
+      - name: Validate upstream source
+        if: steps.release-check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s vectorcraft-src/Cargo.toml
+          test -s vectorcraft-src/Cargo.lock
+
           test -s vectorcraft-src/apps/vectorcraft-web/Trunk.toml
+          test -s vectorcraft-src/apps/vectorcraft-web/index.html
+
           test -s vectorcraft-src/LICENSE-MIT
           test -s vectorcraft-src/LICENSE-APACHE
+
+          test -d craft-fonts/fonts
+
+          echo "Official VectorCraft source validated."
+
+      # --------------------------------------------------
+      # 6. Display runner resources
+      # --------------------------------------------------
+
+      - name: Display runner resources
+        if: steps.release-check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Runner architecture:"
+          uname -m
+
+          echo "Available CPU resources:"
+          nproc
+
+          echo "Available memory:"
+          free -h
+
+          echo "Available disk space:"
+          df -h
+
+      # --------------------------------------------------
+      # 7. Install Rust and restore build cache
+      # --------------------------------------------------
 
       - name: Install Rust and WASM target
         if: steps.release-check.outputs.skip != 'true'
@@ -124,47 +259,297 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: vectorcraft-src -> target
+          shared-key: vectorcraft-web-wasm
+          cache-on-failure: true
+
+      # --------------------------------------------------
+      # 8. Install Trunk and matching wasm-bindgen
+      # --------------------------------------------------
 
       - name: Install Trunk
         if: steps.release-check.outputs.skip != 'true'
-        run: cargo install trunk --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Resolve required wasm-bindgen version
+        if: steps.release-check.outputs.skip != 'true'
+        id: wasm-bindgen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Read the exact wasm-bindgen version from the
+          # official upstream Cargo.lock file.
+
+          version="$(python3 - <<'PY'
+          import tomllib
+
+          with open("vectorcraft-src/Cargo.lock", "rb") as file:
+              lock = tomllib.load(file)
+
+          versions = {
+              package["version"]
+              for package in lock["package"]
+              if package["name"] == "wasm-bindgen"
+          }
+
+          if len(versions) != 1:
+              raise SystemExit(
+                  f"Expected exactly one wasm-bindgen version, found: {versions}"
+              )
+
+          print(next(iter(versions)))
+          PY
+          )"
+
+          if [[ -z "$version" ]]; then
+            echo "::error::Unable to resolve wasm-bindgen version"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          echo "Required wasm-bindgen version: $version"
+
+      - name: Install matching wasm-bindgen CLI
+        if: steps.release-check.outputs.skip != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen.outputs.version }}
+
+      - name: Verify installed build tools
+        if: steps.release-check.outputs.skip != 'true'
+        shell: bash
+        env:
+          WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          echo "Rust version:"
+          rustc --version
+
+          echo "Cargo version:"
+          cargo --version
+
+          echo "Trunk version:"
+          trunk --version
+
+          echo "wasm-bindgen version:"
+          wasm-bindgen --version
+
+          installed_version="$(wasm-bindgen --version | awk '{print $2}')"
+
+          if [[ "$installed_version" != "$WASM_BINDGEN_VERSION" ]]; then
+            echo "::error::Installed wasm-bindgen version does not match Cargo.lock"
+            exit 1
+          fi
+
+          echo "All build tools validated successfully."
+
+      # --------------------------------------------------
+      # 9. Build official VectorCraft Web application
+      # --------------------------------------------------
 
       - name: Build official VectorCraft Web
         if: steps.release-check.outputs.skip != 'true'
+        shell: bash
         working-directory: vectorcraft-src/apps/vectorcraft-web
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: trunk build --release
+          TRUNK_TOOLS_WASM_BINDGEN: ${{ steps.wasm-bindgen.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          echo "Starting official VectorCraft Web build..."
+
+          echo "Available memory before compilation:"
+          free -h
+
+          echo "Available disk space before compilation:"
+          df -h
+
+          # Compile the WebAssembly application once,
+          # directly on the native GitHub Actions runner.
+          #
+          # Keep the upstream Cargo.lock unchanged.
+
+          trunk build --release --locked
+
+          echo "VectorCraft Web compilation completed."
+
+      - name: Display resources after build attempt
+        if: ${{ always() && steps.release-check.outputs.skip == 'false' }}
+        shell: bash
+        run: |
+          echo "Available memory:"
+          free -h
+
+          echo "Available disk space:"
+          df -h
+
+      # --------------------------------------------------
+      # 10. Validate generated WebAssembly application
+      # --------------------------------------------------
+
+      - name: Validate generated VectorCraft Web site
+        if: steps.release-check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SITE="vectorcraft-src/dist/web"
+          WASM_SIZE_THRESHOLD=26214400
+
+          if [[ ! -s "$SITE/index.html" ]]; then
+            echo "::error::Missing or empty index.html"
+            exit 1
+          fi
+
+          shopt -s nullglob
+
+          js_files=("$SITE"/*.js)
+          wasm_files=("$SITE"/*.wasm)
+
+          if (( ${#js_files[@]} == 0 )); then
+            echo "::error::No JavaScript files found"
+            exit 1
+          fi
+
+          if (( ${#wasm_files[@]} == 0 )); then
+            echo "::error::No WebAssembly files found"
+            exit 1
+          fi
+
+          for file in "${js_files[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Invalid JavaScript file: $file"
+              exit 1
+            fi
+          done
+
+          for file in "${wasm_files[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Invalid WebAssembly file: $file"
+              exit 1
+            fi
+
+            size="$(wc -c < "$file")"
+
+            size_mib="$(awk -v bytes="$size" \
+              'BEGIN { printf "%.2f", bytes / 1048576 }')"
+
+            echo "$(basename "$file"): $size bytes ($size_mib MiB)"
+
+            # The 25 MiB threshold applies to certain
+            # static hosting platforms, not Docker/NGINX.
+
+            if (( size > WASM_SIZE_THRESHOLD )); then
+              echo "::warning::$(basename "$file") exceeds 25 MiB ($size_mib MiB). Docker publication will continue."
+            fi
+          done
+
+          if grep -Eq '(src|href)="/[^/]' "$SITE/index.html"; then
+            echo "::error::Root-absolute asset URLs break subpath hosting"
+            exit 1
+          fi
+
+          test -d "$SITE/fonts"
+
+          echo "Generated VectorCraft Web site validated successfully."
+
+          du -sh "$SITE"
+
+      # --------------------------------------------------
+      # 11. Assemble Docker build context
+      # --------------------------------------------------
 
       - name: Assemble Docker build context
         if: steps.release-check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p docker-context/site docker-context/legal
-          cp -a vectorcraft-src/dist/web/. docker-context/site/
-          cp packaging/Dockerfile packaging/nginx.conf packaging/.dockerignore docker-context/
-          cp vectorcraft-src/LICENSE-MIT vectorcraft-src/LICENSE-APACHE docker-context/legal/
+
+          mkdir -p docker-context/site
+          mkdir -p docker-context/legal
+
+          cp -a vectorcraft-src/dist/web/. \
+            docker-context/site/
+
+          cp packaging/Dockerfile \
+             packaging/nginx.conf \
+             packaging/.dockerignore \
+             docker-context/
+
+          # Preserve upstream software licenses.
+
+          cp vectorcraft-src/LICENSE-MIT \
+             vectorcraft-src/LICENSE-APACHE \
+             docker-context/legal/
+
+          # Preserve upstream notices and asset attribution.
+
           for file in NOTICE ATTRIBUTION.md; do
-            if [ -f "vectorcraft-src/$file" ]; then cp "vectorcraft-src/$file" docker-context/legal/; fi
+            if [[ -f "vectorcraft-src/$file" ]]; then
+              cp "vectorcraft-src/$file" docker-context/legal/
+            fi
           done
-          if [ -d craft-fonts ]; then
-            find craft-fonts -type f \( -iname '*OFL*.txt' -o -iname 'LICENSE*' \) -print0 | while IFS= read -r -d '' file; do
-              dest="docker-context/legal/craft-fonts/${file#craft-fonts/}"
-              mkdir -p "$(dirname "$dest")"
-              cp "$file" "$dest"
-            done
+
+          # Preserve shared font licenses.
+
+          if [[ -d craft-fonts ]]; then
+            find craft-fonts -type f \
+              \( -iname '*OFL*.txt' -o -iname 'LICENSE*' \) \
+              -print0 |
+              while IFS= read -r -d '' file; do
+                dest="docker-context/legal/craft-fonts/${file#craft-fonts/}"
+
+                mkdir -p "$(dirname "$dest")"
+
+                cp "$file" "$dest"
+              done
           fi
+
           test -s docker-context/site/index.html
-          find docker-context/site -name '*.wasm' -type f | grep -q .
+          test -s docker-context/Dockerfile
+          test -s docker-context/nginx.conf
+          test -s docker-context/.dockerignore
+
           test -d docker-context/site/fonts
+
+          wasm_file="$(find docker-context/site \
+            -name '*.wasm' -type f -size +0c -print -quit)"
+
+          if [[ -z "$wasm_file" ]]; then
+            echo "::error::No valid WebAssembly file in Docker context"
+            exit 1
+          fi
+
+          echo "Docker build context prepared successfully."
+
+          du -sh docker-context/
+
+      # --------------------------------------------------
+      # 12. Resolve GHCR image name
+      # --------------------------------------------------
 
       - name: Set image name
         if: steps.release-check.outputs.skip != 'true'
         id: image
         shell: bash
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vectorcraft-web" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+
+          image_name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vectorcraft-web"
+
+          echo "name=$image_name" >> "$GITHUB_OUTPUT"
+
+          echo "Docker image: $image_name"
+
+      # --------------------------------------------------
+      # 13. Docker multi-platform setup
+      # --------------------------------------------------
 
       - name: Set up QEMU
         if: steps.release-check.outputs.skip != 'true'
@@ -174,6 +559,10 @@ jobs:
         if: steps.release-check.outputs.skip != 'true'
         uses: docker/setup-buildx-action@v3
 
+      # --------------------------------------------------
+      # 14. GHCR authentication
+      # --------------------------------------------------
+
       - name: Log in to GHCR
         if: steps.release-check.outputs.skip != 'true'
         uses: docker/login-action@v3
@@ -182,6 +571,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # --------------------------------------------------
+      # 15. Build and publish multi-platform Docker image
+      # --------------------------------------------------
+
       - name: Build and publish Docker image
         if: steps.release-check.outputs.skip != 'true'
         id: build
@@ -189,19 +582,71 @@ jobs:
         with:
           context: ./docker-context
           file: ./docker-context/Dockerfile
+
           platforms: linux/amd64,linux/arm64
           push: true
+
           tags: |
             ${{ steps.image.outputs.name }}:latest
             ${{ steps.image.outputs.name }}:${{ steps.upstream-release.outputs.tag }}
             ${{ steps.image.outputs.name }}:upstream-${{ steps.revisions.outputs.short }}
+
           labels: |
             org.opencontainers.image.title=VectorCraft Web
+            org.opencontainers.image.description=Community-maintained WebAssembly build of VectorCraft
             org.opencontainers.image.source=https://github.com/MikaPST/vectorcraft-web
+            org.opencontainers.image.version=${{ steps.upstream-release.outputs.tag }}
             org.opencontainers.image.revision=${{ steps.revisions.outputs.vectorcraft }}
+            org.opencontainers.image.licenses=MIT OR Apache-2.0
             io.mikapst.craft-fonts.commit=${{ steps.revisions.outputs.fonts }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+
+          cache-from: type=gha,scope=vectorcraft-web
+          cache-to: type=gha,mode=max,scope=vectorcraft-web
+
+      # --------------------------------------------------
+      # 16. Verify published multi-platform image
+      # --------------------------------------------------
+
+      - name: Verify published multi-platform image
+        if: steps.release-check.outputs.skip != 'true'
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$IMAGE_DIGEST" ]]; then
+            echo "::error::No published Docker image digest returned"
+            exit 1
+          fi
+
+          echo "Inspecting published Docker image:"
+          echo "$IMAGE_NAME@$IMAGE_DIGEST"
+
+          docker buildx imagetools inspect \
+            "$IMAGE_NAME@$IMAGE_DIGEST"
+
+          docker buildx imagetools inspect \
+            --raw "$IMAGE_NAME@$IMAGE_DIGEST" > image-manifest.json
+
+          for arch in amd64 arm64; do
+            if ! jq -e --arg arch "$arch" \
+              'any(.manifests[]?; .platform.os == "linux" and .platform.architecture == $arch)' \
+              image-manifest.json > /dev/null; then
+
+              echo "::error::Missing linux/$arch image in published manifest"
+              exit 1
+            fi
+
+            echo "Verified platform: linux/$arch"
+          done
+
+          echo "Multi-platform Docker image validated successfully."
+
+      # --------------------------------------------------
+      # 17. Create or update GitHub Release
+      # --------------------------------------------------
 
       - name: Create or update MikaPST GitHub Release
         if: steps.release-check.outputs.skip != 'true'
@@ -213,46 +658,89 @@ jobs:
           UPSTREAM_PUBLISHED_AT: ${{ steps.upstream-release.outputs.published_at }}
           UPSTREAM_PRERELEASE: ${{ steps.upstream-release.outputs.prerelease }}
           UPSTREAM_SHA: ${{ steps.revisions.outputs.vectorcraft }}
+          UPSTREAM_SHORT_SHA: ${{ steps.revisions.outputs.short }}
           FONTS_SHA: ${{ steps.revisions.outputs.fonts }}
+          WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
           IMAGE_NAME: ${{ steps.image.outputs.name }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         with:
           script: |
             const tag = process.env.UPSTREAM_TAG;
-            const { data: upstream } = await github.rest.repos.getReleaseByTag({
-              owner: 'storytold', repo: 'vectorcraft', tag
-            });
+
+            const { data: upstream } =
+              await github.rest.repos.getReleaseByTag({
+                owner: 'storytold',
+                repo: 'vectorcraft',
+                tag
+              });
+
             const image = process.env.IMAGE_NAME;
+
             const body = [
               `This release packages **${process.env.UPSTREAM_NAME}** as a self-hosted Docker image.`,
-              '', '## Docker image',
+              '',
+              '## Docker image',
               `- \`${image}:latest\``,
               `- \`${image}:${tag}\``,
-              `- \`${image}:upstream-${process.env.UPSTREAM_SHA.slice(0, 12)}\``,
-              '', 'Supported platforms: `linux/amd64`, `linux/arm64`.',
-              '', '## Upstream project',
+              `- \`${image}:upstream-${process.env.UPSTREAM_SHORT_SHA}\``,
+              '',
+              'Supported platforms: `linux/amd64`, `linux/arm64`.',
+              '',
+              '## Upstream project',
               `- Official release: ${process.env.UPSTREAM_URL}`,
               `- Upstream commit: \`${process.env.UPSTREAM_SHA}\``,
               `- craft-fonts commit: \`${process.env.FONTS_SHA}\``,
               `- Published upstream: ${process.env.UPSTREAM_PUBLISHED_AT || 'not specified'}`,
-              '', '## Upstream release notes',
+              '',
+              '## Upstream release notes',
               upstream.body || 'No release notes provided.',
-              '', '## Image details',
+              '',
+              '## Image details',
               `- Image digest: \`${process.env.IMAGE_DIGEST}\``,
+              `- wasm-bindgen version: \`${process.env.WASM_BINDGEN_VERSION}\``,
+              '- Build source: official VectorCraft upstream release.',
+              '- WebAssembly compilation: native GitHub Actions runner.',
+              '- Runtime: multi-platform NGINX Docker image.',
+              '- Validation: published manifest verified for AMD64 and ARM64.',
               '- Community-maintained packaging; not an official VectorCraft release.'
             ].join('\n');
+
             let existing;
+
             try {
-              ({ data: existing } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag }));
+              ({ data: existing } =
+                await github.rest.repos.getReleaseByTag({
+                  ...context.repo,
+                  tag
+                }));
             } catch (error) {
-              if (error.status !== 404) throw error;
+              if (error.status !== 404) {
+                throw error;
+              }
             }
+
             const args = {
-              ...context.repo, tag_name: tag, name: `VectorCraft Web ${tag}`,
-              body, draft: false, prerelease: process.env.UPSTREAM_PRERELEASE === 'true'
+              ...context.repo,
+              tag_name: tag,
+              name: `VectorCraft Web ${tag}`,
+              body,
+              draft: false,
+              prerelease:
+                process.env.UPSTREAM_PRERELEASE === 'true'
             };
+
             if (existing) {
-              await github.rest.repos.updateRelease({ ...args, release_id: existing.id });
+              await github.rest.repos.updateRelease({
+                ...args,
+                release_id: existing.id
+              });
+
+              core.info(`Updated GitHub Release ${tag}.`);
             } else {
-              await github.rest.repos.createRelease({ ...args, target_commitish: context.sha });
+              await github.rest.repos.createRelease({
+                ...args,
+                target_commitish: context.sha
+              });
+
+              core.info(`Created GitHub Release ${tag}.`);
             }
